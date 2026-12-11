@@ -1,5 +1,5 @@
-import { spawnSync, spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
+﻿import { spawnSync, spawn } from 'node:child_process';
+import { mkdir, readFile, writeFile, stat, unlink } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,9 +17,9 @@ const edgeCandidates = [
 const browserPath = edgeCandidates.find((candidate) => existsSync(candidate));
 const port = Number(process.env.TRUSTGRID_CDP_PORT || 9445);
 const outputDir = path.join(root, 'submission');
-const outputBase = path.join(outputDir, 'trustgrid-track3-demo');
+const outputBase = path.join(outputDir, 'trustgrid-track3-demo-detailed');
 const tempDir = path.join(root, '.tmp', 'track3-video');
-const downloadName = 'trustgrid-track3-demo';
+const downloadName = 'trustgrid-track3-demo-detailed';
 
 function readEnv(key) {
   try {
@@ -52,12 +52,12 @@ async function cdpConnection(wsUrl) {
     else item.resolve(message.result || {});
   });
   return {
-    send(method, params = {}, timeout = 30000) {
+    send(method, params = {}, timeout = 30000, sessionId) {
       return new Promise((resolve, reject) => {
         const id = ++nextId;
         const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, timeout);
         pending.set(id, { resolve, reject, timer });
-        socket.send(JSON.stringify({ id, method, params }));
+        socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
       });
     },
     close() { socket.close(); },
@@ -86,6 +86,12 @@ async function waitForBrowser() {
 async function main() {
   if (!browserPath) throw new Error('Install Microsoft Edge or set TRUSTGRID_BROWSER to a browser executable.');
   if (!existsSync(python)) throw new Error('Create agents/.venv and install agents/requirements.txt first.');
+  for (const extension of ['mp4', 'webm']) {
+    const priorVideo = `${outputBase}.${extension}`;
+    if (!existsSync(priorVideo)) continue;
+    if (!process.argv.includes('--overwrite')) throw new Error(`Refusing to overwrite ${priorVideo}; pass --overwrite to replace it.`);
+    await unlink(priorVideo);
+  }
   for (const url of [`${baseUrl}/actuator/health`, 'http://127.0.0.1:8090/health']) {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`Required demo service is not healthy: ${url}`);
@@ -94,7 +100,7 @@ async function main() {
   await mkdir(outputDir, { recursive: true });
   await mkdir(tempDir, { recursive: true });
 
-  console.log('Running the live acceptance scenarios to provide fresh, real task evidence…');
+  console.log('Running the live acceptance scenarios to provide fresh, real task evidenceâ€¦');
   const smoke = spawnSync(python, [path.join(root, 'scripts', 'live-smoke.py')], {
     cwd: root, env: { ...process.env, TRUSTGRID_BASE_URL: baseUrl, TRUSTGRID_ADMIN_EMAIL: email, TRUSTGRID_ADMIN_PASSWORD: password },
     encoding: 'utf8', timeout: 180000,
@@ -104,14 +110,20 @@ async function main() {
 
   const profile = path.join(tempDir, `browser-profile-${Date.now()}`);
   const browser = spawn(browserPath, [
-    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+    '--no-sandbox', '--disable-features=RendererCodeIntegrity', '--remote-allow-origins=*',
     '--allow-file-access-from-files', `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`, 'about:blank',
+    `--user-data-dir=${profile}`, `${baseUrl}/`,
   ], { windowsHide: true, stdio: 'ignore' });
+  let browserCdp;
   let cdp;
   try {
     const page = await waitForBrowser();
-    cdp = await cdpConnection(page.webSocketDebuggerUrl);
+    const browserInfo = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+    browserCdp = await cdpConnection(browserInfo.webSocketDebuggerUrl);
+    const attached = await browserCdp.send('Target.attachToTarget', { targetId: page.id, flatten: true });
+    const sessionId = attached.sessionId;
+    cdp = { send: (method, params = {}, timeout = 30000) => browserCdp.send(method, params, timeout, sessionId) };
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
@@ -128,25 +140,51 @@ async function main() {
       headers: { Cookie: loginCookies.cookies.map(({ name, value }) => `${name}=${value}`).join('; ') },
     });
 
+    const controlTasks = JSON.parse(await evaluate(cdp, `(async()=>{
+      const csrf=await fetch('/api/auth/csrf',{credentials:'same-origin'}).then(r=>r.json());
+      const call=async(path,method='GET',body)=>{const headers={};if(method!=='GET')headers['X-XSRF-TOKEN']=csrf.token;if(body&&!(body instanceof FormData)){headers['Content-Type']='application/json';body=JSON.stringify(body)}const response=await fetch(path,{method,headers,body,credentials:'same-origin'});const raw=await response.text();if(!response.ok)throw new Error(method+' '+path+' failed: HTTP '+response.status+' '+raw);return raw?JSON.parse(raw):{}};
+      const create=async(scenario,title)=>{const form=new FormData();form.append('title',title);form.append('request','Review the synthetic retention policy, cite evidence, and prepare a controlled action.');form.append('scenario',scenario);return call('/api/tasks','POST',form)};
+      const approval=await create('approval','Recorded demo: approval checkpoint');let approvalDetail;
+      for(let i=0;i<120;i++){approvalDetail=await call('/api/tasks/'+encodeURIComponent(approval.id));if(approvalDetail.status==='waiting_approval')break;if(['failed','completed'].includes(approvalDetail.status))throw new Error('Approval task skipped its waiting state: '+approvalDetail.status);await new Promise(r=>setTimeout(r,250))}
+      if(approvalDetail?.status!=='waiting_approval'||!approvalDetail.approvals?.length)throw new Error('Approval task did not reach the pending human checkpoint.');
+      const queued=await create('normal','Recorded demo: queued pause and resume');const paused=await call('/api/tasks/'+encodeURIComponent(queued.id)+'/pause','POST');
+      if(paused.status!=='paused')throw new Error('Queue pause did not succeed: '+paused.status);
+      return JSON.stringify({approvalTaskId:approval.id,approvalId:approvalDetail.approvals[0].id,queuedTaskId:queued.id});
+    })()`,120000));
+
+    const runIds = Object.fromEntries(evidence.scenarios.map((item) => [item.scenario, item.taskId]));
+    const workflowRoute = (taskId) => `/workflows?task=${encodeURIComponent(taskId)}`;
     const scenes = [
-      { id: 'overview', route: '/', title: 'One control tower for agent work', caption: 'Live metrics, agent health, approvals, security events, and audit integrity.' },
-      { id: 'agents', route: '/agents', title: 'Distinct agents, explicit grants', caption: 'Inspect the specialist directory and each agent’s allowed resources and actions.' },
-      ...evidence.scenarios.map((item) => ({
-        id: item.scenario,
-        route: `/workflows?task=${encodeURIComponent(item.taskId)}`,
-        title: ({ normal: 'Normal review', injection: 'Shield isolates injected instructions', unauthorized: 'Checkpoint defaults to deny', approval: 'Human approval pauses sensitive work', failure: 'Bounded retry recovers safely' })[item.scenario],
-        caption: ({ normal: 'Verified source evidence and one local synthetic sandbox action.', injection: 'The hostile line was detected; the reviewed policy content stayed isolated.', unauthorized: 'The ungranted transfer was denied and no action executed.', approval: 'An administrator approved the typed proposal; the task resumed.', failure: 'The first tool attempt failed; the retry completed with the stable idempotency key.' })[item.scenario],
-      })),
-      { id: 'audit', route: '/audit', title: 'A replayable, tamper-evident Black Box', caption: 'Review decisions, verify the chain, and replay stored events without rerunning tools.' },
-      { id: 'memory', route: '/memory', title: 'Context stays in its authorized scope', caption: 'Inspect persistent user, team, and organization memory records.' },
+      { id: 'overview', route: '/', title: 'TrustGrid: governed work at a glance', caption: 'The control tower shows agent health, background runs, human approvals, security events, and audit integrity.' },
+      { id: 'agents', route: '/agents', title: '1. Every agent has a bounded identity', caption: 'Six specialists have separate badges and explicit grants. Spring Checkpoint verifies each grant before protected reads or actions.' },
+      { id: 'normal-start', route: workflowRoute(runIds.normal), scrollY: 0, title: '2. A policy task enters the queue', caption: 'The Orchestrator discovers enabled specialists, then Shield, Research, Verification, Compliance, and Action handle typed steps.' },
+      { id: 'normal-evidence', route: workflowRoute(runIds.normal), scrollY: 620, title: '3. Evidence is screened and checked', caption: 'Shield scans the synthetic document. Research links claims to source passages; Verification checks each claim against that evidence.' },
+      { id: 'normal-action', route: workflowRoute(runIds.normal), scrollY: 1260, title: '4. Checkpoint gates the tool call', caption: 'Compliance classifies risk. Checkpoint authorizes the typed proposal; only then does the local sandbox record its synthetic action.' },
+      { id: 'injection-shield', route: workflowRoute(runIds.injection), scrollY: 650, title: '5. Shield contains prompt injection', caption: 'The hostile instruction is detected and isolated as untrusted document text. It cannot change system policy or agent permissions.' },
+      { id: 'checkpoint-deny', route: workflowRoute(runIds.unauthorized), scrollY: 1040, title: '6. Unauthorized actions are denied', caption: 'The requested transfer has no matching grant. Checkpoint records DENY, and the task result confirms no sandbox action executed.' },
+      { id: 'approval-waiting', route: workflowRoute(controlTasks.approvalTaskId), scrollY: 0, title: '7. High-risk work pauses for a person', caption: 'The task reaches waiting approval before the tool runs. Its typed proposal and policy rationale are presented for review.' },
+      { id: 'approval-center', route: '/approvals', scrollY: 0, title: '8. An administrator reviews the proposal', caption: 'The Approval Center displays the requested action, risk, and Checkpoint rationale, with explicit approve and reject controls.' },
+      { id: 'approval-resumed', route: workflowRoute(controlTasks.approvalTaskId), scrollY: 1220, title: '9. Approval resumes the same workflow', caption: 'The administrator records a decision. The task resumes, logs that decision, and completes the approved synthetic action.' },
+      { id: 'failure-retry', route: workflowRoute(runIds.failure), scrollY: 1280, title: '10. Failure recovery is bounded', caption: 'The first tool attempt fails and is recorded. A bounded retry with the same idempotency key succeeds without a duplicate action.' },
+      { id: 'queue-paused', route: workflowRoute(controlTasks.queuedTaskId), scrollY: 0, title: '11. Queued work can be paused', caption: 'Before a worker claims it, an administrator pauses the queued task. Its state persists and its agent steps have not started.' },
+      { id: 'queue-resumed', route: workflowRoute(controlTasks.queuedTaskId), scrollY: 1180, title: '12. Resume continues background execution', caption: 'The task returns to the Redis queue, runs its governed steps, and records one successful local sandbox action.' },
+      { id: 'security', route: '/security', scrollY: 0, title: '13. Security events stay reviewable', caption: 'Shield findings and blocked calls are listed with severity, resolution, task reference, and evidence hash.' },
+      { id: 'audit-verified', route: '/audit', scrollY: 0, title: '14. The Black Box verifies its chain', caption: 'Each event links to the previous hash. The administrator verifies integrity and inspects the selected task timeline.' },
+      { id: 'audit-readonly', route: '/audit', scrollY: 0, title: '15. Replay never reruns a tool', caption: 'Read-only replay returns stored events and reports reexecuted: false, so reviewing history cannot trigger another action.' },
+      { id: 'memory', route: '/memory', scrollY: 0, title: '16. Memory follows access scope', caption: 'User, team, and organization records stay separated. The current user only sees records their scope permits.' },
+      { id: 'closing', route: '/', scrollY: 0, title: 'Governance is visible at every step', caption: 'The agent graph is deterministic; documents and actions are synthetic; the sandbox is local-only. No external tool is called.' },
     ];
 
     const captured = [];
-    for (const scene of scenes) {
-      if (scene.id !== 'overview') {
-        await evaluate(cdp, `(()=>{history.pushState({},'',${JSON.stringify(scene.route)});window.dispatchEvent(new PopStateEvent('popstate'))})()`);
+    let currentRoute = '';
+    async function capture(scene) {
+      if (scene.route !== currentRoute) {
+        await evaluate(cdp, `(()=>{history.pushState({},'',${JSON.stringify(scene.route)});window.dispatchEvent(new PopStateEvent('popstate'));window.scrollTo(0,0)})()`);
+        currentRoute = scene.route;
+        await sleep(1900);
       }
-      await sleep(scene.id === 'overview' ? 1400 : 1100);
+      await evaluate(cdp, `window.scrollTo(0,${scene.scrollY || 0})`);
+      await sleep(450);
       const sessionCheck = JSON.parse(await evaluate(cdp, "(async()=>JSON.stringify({status:await fetch('/api/auth/session',{credentials:'same-origin'}).then(response=>response.status),signInError:(document.querySelector('main')?.innerText||'').includes('Sign in to continue.')}))()"));
       console.log(`Authenticated app session at ${scene.id}: HTTP ${sessionCheck.status}; sign-in error visible: ${sessionCheck.signInError}`);
       if (sessionCheck.status !== 200 || sessionCheck.signInError) throw new Error(`Authentication failed in the ${scene.id} view.`);
@@ -157,6 +195,43 @@ async function main() {
       console.log(`Captured live view: ${scene.id}`);
     }
 
+    for (const scene of scenes.slice(0, 9)) await capture(scene);
+
+    const approve = JSON.parse(await evaluate(cdp, `(async()=>{
+      const csrf=await fetch('/api/auth/csrf',{credentials:'same-origin'}).then(r=>r.json());
+      const response=await fetch('/api/approvals/${encodeURIComponent(controlTasks.approvalId)}/decision',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-XSRF-TOKEN':csrf.token},body:JSON.stringify({decision:'approved',note:'Recorded demonstration approval'})});
+      if(!response.ok)throw new Error('Could not approve recorded demo task: HTTP '+response.status);
+      let task;for(let i=0;i<120;i++){task=await fetch('/api/tasks/${encodeURIComponent(controlTasks.approvalTaskId)}',{credentials:'same-origin'}).then(r=>r.json());if(task.status==='completed')break;await new Promise(r=>setTimeout(r,250))}
+      if(task?.status!=='completed')throw new Error('Approved task did not resume and complete.');return JSON.stringify({status:task.status});
+    })()`,120000));
+    if (approve.status !== 'completed') throw new Error('The approval demonstration did not complete.');
+    await capture(scenes[9]);
+    await capture(scenes[10]);
+    await capture(scenes[11]);
+
+    const resumeQueue = JSON.parse(await evaluate(cdp, `(async()=>{
+      const csrf=await fetch('/api/auth/csrf',{credentials:'same-origin'}).then(r=>r.json());
+      const response=await fetch('/api/tasks/${encodeURIComponent(controlTasks.queuedTaskId)}/resume',{method:'POST',credentials:'same-origin',headers:{'X-XSRF-TOKEN':csrf.token}});
+      if(!response.ok)throw new Error('Could not resume recorded queue task: HTTP '+response.status);
+      let task;for(let i=0;i<120;i++){task=await fetch('/api/tasks/${encodeURIComponent(controlTasks.queuedTaskId)}',{credentials:'same-origin'}).then(r=>r.json());if(task.status==='completed')break;await new Promise(r=>setTimeout(r,250))}
+      if(task?.status!=='completed'||task.result?.actionExecuted!==true)throw new Error('Resumed task did not complete with one sandbox action.');return JSON.stringify({status:task.status,actionExecuted:task.result.actionExecuted});
+    })()`,120000));
+    if (resumeQueue.status !== 'completed' || !resumeQueue.actionExecuted) throw new Error('The queue pause/resume demonstration did not complete.');
+    await capture(scenes[12]);
+    await capture(scenes[13]);
+
+    await evaluate(cdp, `(()=>{history.pushState({},'',${JSON.stringify(scenes[14].route)});window.dispatchEvent(new PopStateEvent('popstate'));window.scrollTo(0,0)})()`);
+    currentRoute = scenes[14].route;
+    await sleep(1900);
+    await evaluate(cdp, `(()=>{const select=[...document.querySelectorAll('main select')].find(item=>[...item.options].some(option=>option.textContent.toLowerCase().includes('live smoke: failure')));if(select){const option=[...select.options].find(item=>item.textContent.toLowerCase().includes('live smoke: failure'));const setter=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set;setter.call(select,option.value);select.dispatchEvent(new Event('change',{bubbles:true}))}const button=[...document.querySelectorAll('button')].find(item=>item.innerText.includes('Verify chain'));button?.click()})()`);
+    await sleep(1000);
+    await capture(scenes[14]);
+    await evaluate(cdp, `(()=>[...document.querySelectorAll('button')].find(item=>item.innerText.includes('Read-only replay'))?.click())()`);
+    await sleep(850);
+    await capture(scenes[15]);
+    await capture(scenes[16]);
+    await capture(scenes[17]);
+
     const template = await readFile(path.join(root, 'scripts', 'demo-composer.html'), 'utf8');
     const captureInfo = JSON.parse(await evaluate(cdp, `JSON.stringify({mp4:MediaRecorder.isTypeSupported("video/mp4;codecs=avc1.42E01E"),webm:MediaRecorder.isTypeSupported("video/webm;codecs=vp9")})`));
     const mime = captureInfo.mp4 ? 'video/mp4;codecs=avc1.42E01E' : captureInfo.webm ? 'video/webm;codecs=vp9' : 'video/webm';
@@ -165,13 +240,14 @@ async function main() {
     if (existsSync(output)) throw new Error(`Refusing to overwrite an existing video: ${output}`);
 
     const html = template.replace('__SCENES__', JSON.stringify(captured))
-      .replace('__MIME__', JSON.stringify(mime)).replace('__FILENAME__', JSON.stringify(`${downloadName}.${extension}`));
+      .replace('__MIME__', JSON.stringify(mime)).replace('__FILENAME__', JSON.stringify(`${downloadName}.${extension}`))
+      .replace('__DURATION__', '8500');
     const composerFile = path.join(tempDir, 'composer.html');
     await writeFile(composerFile, html, 'utf8');
-    await cdp.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: outputDir });
+    await browserCdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: outputDir, eventsEnabled: true });
     await cdp.send('Page.navigate', { url: pathToFileURL(composerFile).href });
     await sleep(800);
-    const recording = JSON.parse(await evaluate(cdp, 'startRecording()', 150000));
+    const recording = JSON.parse(await evaluate(cdp, 'startRecording()', 210000));
     const expected = path.join(outputDir, `${downloadName}.${recording.extension}`);
     for (let attempt = 0; attempt < 80 && !existsSync(expected); attempt += 1) await sleep(250);
     if (!existsSync(expected)) throw new Error('Edge finished rendering but the video download was not written.');
@@ -179,8 +255,8 @@ async function main() {
     console.log(JSON.stringify({ video: expected, bytes: info.size, durationSeconds: recording.durationSeconds,
       format: recording.mimeType, capturedScreens: captured.length, smokeAuditEvents: evidence.auditIntegrity.checked }, null, 2));
   } finally {
-    try { await cdp?.send('Browser.close', {}, 3000); } catch { /* Browser may already be closing. */ }
-    cdp?.close();
+    try { await browserCdp?.send('Browser.close', {}, 3000); } catch { /* Browser may already be closing. */ }
+    browserCdp?.close();
     if (browser.exitCode === null) browser.kill();
   }
 }
