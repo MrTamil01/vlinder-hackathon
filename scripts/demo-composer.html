@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TrustGrid demo video composer</title>
+  <style>
+    html,body{margin:0;width:100%;height:100%;background:#0f172a;color:#fff;font:16px Inter,Segoe UI,Arial,sans-serif;overflow:hidden}
+    body{display:grid;place-items:center}canvas{width:min(100vw,160vh);height:auto;max-height:100vh;background:#f8fafc}
+  </style>
+</head>
+<body>
+<canvas id="frame" width="1440" height="900"></canvas>
+<script>
+const scenes=__SCENES__;
+const mimeType=__MIME__;
+const filename=__FILENAME__;
+const canvas=document.querySelector('#frame');
+const ctx=canvas.getContext('2d');
+const images=scenes.map(scene=>{const image=new Image();image.src=scene.data;return image;});
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function draw(scene,index,progress){
+  ctx.fillStyle='#f8fafc';ctx.fillRect(0,0,1440,900);
+  ctx.fillStyle='#0f172a';ctx.fillRect(0,0,1440,66);
+  ctx.fillStyle='#ffffff';ctx.font='600 22px Segoe UI,Arial';ctx.fillText('TRUSTGRID',50,42);
+  ctx.fillStyle='#94a3b8';ctx.font='14px Segoe UI,Arial';ctx.fillText('GOVERNED MULTI-AGENT WORKFLOW',194,41);
+  ctx.fillStyle='#16a34a';ctx.beginPath();ctx.arc(1355,33,6,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#cbd5e1';ctx.font='13px Segoe UI,Arial';ctx.fillText('LIVE APP CAPTURE',1370,38);
+  ctx.fillStyle='#e2e8f0';ctx.fillRect(42,84,1356,694);
+  ctx.save();
+  const image=images[index], box={x:56,y:98,w:1328,h:666};
+  const scale=Math.min(box.w/image.width,box.h/image.height)*(1+progress*.012);
+  const w=image.width*scale,h=image.height*scale;
+  ctx.translate(720+(progress-.5)*5,431);ctx.drawImage(image,-w/2,-h/2,w,h);
+  ctx.restore();
+  ctx.fillStyle='#0f172a';ctx.fillRect(0,790,1440,110);
+  ctx.fillStyle='#60a5fa';ctx.font='700 12px Segoe UI,Arial';ctx.fillText(`SCENARIO ${String(index+1).padStart(2,'0')} / ${String(scenes.length).padStart(2,'0')}`,52,816);
+  ctx.fillStyle='#ffffff';ctx.font='600 25px Segoe UI,Arial';ctx.fillText(scene.title,52,850);
+  ctx.fillStyle='#cbd5e1';ctx.font='15px Segoe UI,Arial';ctx.fillText(scene.caption.slice(0,145),52,877);
+  ctx.fillStyle='#334155';ctx.fillRect(0,894,1440,6);
+  ctx.fillStyle='#2563eb';ctx.fillRect(0,894,1440*((index+progress)/scenes.length),6);
+  ctx.fillStyle='#94a3b8';ctx.font='12px Segoe UI,Arial';ctx.fillText('Synthetic demo data · local sandbox only · no external actions',1015,816);
+}
+
+window.startRecording=async function(){
+  await Promise.all(images.map(image=>image.decode()));
+  const stream=canvas.captureStream(12);
+  const recorder=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:2200000});
+  const chunks=[];
+  recorder.ondataavailable=event=>{if(event.data.size)chunks.push(event.data)};
+  const stopped=new Promise((resolve,reject)=>{recorder.onstop=resolve;recorder.onerror=event=>reject(event.error||new Error('Video encoder failed'))});
+  const started=performance.now();
+  recorder.start(500);
+  for(let i=0;i<scenes.length;i++){
+    const from=performance.now();
+    while(performance.now()-from<6200){draw(scenes[i],i,Math.min(1,(performance.now()-from)/6200));await wait(83)}
+  }
+  draw(scenes.at(-1),scenes.length-1,1);
+  await wait(250);
+  recorder.stop();
+  await stopped;
+  stream.getTracks().forEach(track=>track.stop());
+  const blob=new Blob(chunks,{type:mimeType});
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement('a');link.href=url;link.download=filename;document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+  return JSON.stringify({mimeType:blob.type,bytes:blob.size,durationSeconds:Math.round((performance.now()-started)/1000),extension:filename.split('.').pop()});
+};
+</script>
+</body>
+</html>

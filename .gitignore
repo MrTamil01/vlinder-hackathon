@@ -1,0 +1,17 @@
+node_modules/
+.env
+*.log
+logs/
+.tmp/
+.tools/
+agents/.venv/
+agents/__pycache__/
+agents/.pytest_cache/
+backend/target/
+backend/src/main/resources/static/assets/
+backend/src/main/resources/static/index.html
+dist/
+
+.pytest_cache/
+**/.pytest_cache/
+**/__pycache__/
